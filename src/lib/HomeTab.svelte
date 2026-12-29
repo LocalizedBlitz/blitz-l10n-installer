@@ -33,6 +33,17 @@
     is_compatible: boolean;
   }
 
+  interface LocalizationUpdateInfo {
+    has_update: boolean;
+    l10n_update_available: boolean;
+    font_update_available: boolean;
+    remote_loc_version: string;
+    remote_supported_game_version: string;
+    remote_compatible: boolean;
+    remote_l10n_etag: string;
+    remote_font_etag: string;
+  }
+
   interface ProgressPayload {
     step: string;
     percent: number;
@@ -53,6 +64,8 @@
 
   let instances: InstanceInfo[] = $state([]);
   let statuses: Record<string, BlitzStatus> = $state({});
+  let updateInfos: Record<string, LocalizationUpdateInfo> = $state({});
+  let checkingUpdates: Record<string, boolean> = $state({});
   let scanning: boolean = $state(false);
   let refreshing: boolean = $state(false);
   let toastMessage: string | null = $state(null);
@@ -66,13 +79,13 @@
   let blitzLangId: string = $state('zh_CN');
 
   let installingPath: string = $state('');
+  let installMode: 'install' | 'update' = $state('install');
 
   function t(key: string, params?: Record<string, string>): string { return getTranslation(key, lang, params); }
 
   function formatBytes(bytes: number): string {
     if (bytes >= 1048576) { const v = (bytes / 1048576).toFixed(1); return (v.endsWith('.0') ? v.slice(0, -2) : v) + ' MB'; }
     if (bytes >= 1024) { const v = (bytes / 1024).toFixed(1); return (v.endsWith('.0') ? v.slice(0, -2) : v) + ' KB'; }
-    return bytes + ' B';
     return bytes + ' B';
   }
 
@@ -87,17 +100,18 @@
   $effect(() => {
     listen<ProgressPayload>('install-progress', (event) => {
       const p = event.payload;
+      const isStart = p.step === 'start';
       installProgress = {
         visible: p.step !== 'done',
         percent: p.percent,
         message: p.message_key ? t('progress.' + p.message_key) : '',
-        downloadedBytes: p.downloaded_bytes > 0 ? p.downloaded_bytes : installProgress.downloadedBytes,
-        totalBytes: p.total_bytes > 0 ? p.total_bytes : installProgress.totalBytes,
+        downloadedBytes: isStart ? 0 : (p.downloaded_bytes > 0 ? p.downloaded_bytes : installProgress.downloadedBytes),
+        totalBytes: isStart ? 0 : (p.total_bytes > 0 ? p.total_bytes : installProgress.totalBytes),
         isDownload: p.step === 'download',
       };
       if (p.step === 'done') {
         refreshStatuses();
-        showToast(t('status.localization_installed'), 'success');
+        showToast(installMode === 'update' ? t('status.localization_updated') : t('status.localization_installed'), 'success');
         installingPath = '';
       }
     }).then(fn => { unlistenProgress = fn; });
@@ -151,6 +165,38 @@
       }
     }
     statuses = map;
+    // Prune stale update infos for uninstalled or removed instances
+    const nextUpdates: Record<string, LocalizationUpdateInfo> = {};
+    for (const [p, info] of Object.entries(updateInfos)) {
+      if (map[p]?.loc_installed) {
+        nextUpdates[p] = info;
+      }
+    }
+    updateInfos = nextUpdates;
+    checkLocalizationUpdates();
+  }
+
+  async function checkLocalizationUpdates() {
+    const installed = instances.filter(inst => statuses[inst.path]?.loc_installed);
+    await Promise.all(installed.map(async (inst) => {
+      const path = inst.path;
+      const status = statuses[path];
+      if (!status?.loc_installed) return;
+      checkingUpdates = { ...checkingUpdates, [path]: true };
+      try {
+        const info = await invoke<LocalizationUpdateInfo>('check_localization_update', {
+          blitzPath: path,
+          langId: status.loc_language || blitzLangId,
+        });
+        if (statuses[path]?.loc_installed) {
+          updateInfos = { ...updateInfos, [path]: info };
+        }
+      } catch {
+        // Silent failure so offline usage is not disrupted
+      } finally {
+        checkingUpdates = { ...checkingUpdates, [path]: false };
+      }
+    }));
   }
 
   async function loadLangId() {
@@ -216,7 +262,9 @@
   function onKillCancel() { showKillConfirm = false; pendingKillAction = null; }
 
   async function onInstall(path: string) {
+    installMode = 'install';
     installingPath = path;
+    installProgress = { visible: false, percent: 0, message: '', downloadedBytes: 0, totalBytes: 0, isDownload: false };
     try {
       await invoke<string>('download_and_install_blitz', { blitzPath: path, langId: blitzLangId });
     } catch (e: any) {
@@ -225,9 +273,25 @@
     }
   }
 
+  async function onUpdate(path: string) {
+    installMode = 'update';
+    installingPath = path;
+    installProgress = { visible: false, percent: 0, message: '', downloadedBytes: 0, totalBytes: 0, isDownload: false };
+    try {
+      const langId = statuses[path]?.loc_language || blitzLangId;
+      await invoke<string>('download_and_install_blitz', { blitzPath: path, langId });
+    } catch (e: any) {
+      installingPath = '';
+      showToast(t('dialog.update_failed_detail', { error: String(e) }), 'error');
+    }
+  }
+
   async function onUninstall(path: string) {
     try {
       await invoke<string>('full_uninstall', { path });
+      const nextUpdates = { ...updateInfos };
+      delete nextUpdates[path];
+      updateInfos = nextUpdates;
       showToast(t('dialog.uninstall_success'), 'success');
       await refreshStatuses();
     } catch (e: any) {
@@ -264,6 +328,7 @@
   {:else}
     {#each instances as inst (inst.path)}
       {@const status = statuses[inst.path]}
+      {@const updateInfo = updateInfos[inst.path]}
       {@const running = runningStates[inst.path] ?? false}
       <div class="card">
         <div class="card-body p-5">
@@ -274,7 +339,9 @@
                 <span class="badge badge-warning">{t('status.running')}</span>
               {/if}
               {#if status?.loc_installed}
-                {#if status.is_compatible}
+                {#if updateInfo?.has_update}
+                  <span class="badge badge-warning">{t('status.update_available')}</span>
+                {:else if status.is_compatible}
                   <span class="badge badge-success">{t('status.localization_installed')}</span>
                 {:else}
                   <span class="badge badge-muted">{t('status.no_compatible_version')}</span>
@@ -297,6 +364,13 @@
             <span>
               {#if status?.loc_installed}
                 {status.loc_version || '?'}
+                {#if updateInfo?.l10n_update_available && updateInfo.remote_loc_version}
+                  {#if updateInfo.remote_compatible}
+                    <span class="text-xs ml-1.5 font-medium" style="color: var(--warning);">{t('status.update_available_version', { version: updateInfo.remote_loc_version })}</span>
+                  {:else if updateInfo.remote_supported_game_version}
+                    <span class="text-xs text-muted ml-1.5">({t('status.remote_requires_game_version', { version: updateInfo.remote_loc_version, gameVersion: updateInfo.remote_supported_game_version })})</span>
+                  {/if}
+                {/if}
               {:else}
                 {t('status.not_installed')}
               {/if}
@@ -305,6 +379,9 @@
             <span>
               {#if status?.loc_installed && status.font_version}
                 {status.font_version}
+                {#if updateInfo?.font_update_available}
+                  <span class="badge badge-warning ml-1.5">{t('status.update_available_short')}</span>
+                {/if}
               {:else if status?.loc_installed}
                 -
               {:else}
@@ -346,7 +423,15 @@
                 {t('button.launch')}
               </button>
               {#if status?.loc_installed}
-                <button class="btn btn-sm btn-danger" onclick={() => withKillCheck(inst.path, () => onUninstall(inst.path))}>
+                {#if updateInfo?.has_update}
+                  <button class="btn btn-sm btn-primary" onclick={() => withKillCheck(inst.path, () => onUpdate(inst.path))} disabled={installingPath !== ''}>
+                    {#if installingPath === inst.path}
+                      <svg class="animate-spin h-3 w-3 text-muted" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
+                    {/if}
+                    {t('button.update_localization')}
+                  </button>
+                {/if}
+                <button class="btn btn-sm btn-danger" onclick={() => withKillCheck(inst.path, () => onUninstall(inst.path))} disabled={installingPath !== ''}>
                   {t('button.uninstall_localization')}
                 </button>
               {:else}

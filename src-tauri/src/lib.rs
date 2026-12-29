@@ -121,6 +121,16 @@ fn check_blitz_status(blitz_path: String) -> localization::BlitzStatus {
     localization::check_blitz_status(&blitz_path, &exe_version)
 }
 
+#[tauri::command]
+async fn check_localization_update(
+    blitz_path: String,
+    lang_id: String,
+) -> Result<localization::LocalizationUpdateInfo, String> {
+    let app_config = config::load_config().unwrap_or_default();
+    let proxy_url = config::build_proxy_url(&app_config.proxy);
+    localization::check_localization_update(&blitz_path, &lang_id, proxy_url.as_deref()).await
+}
+
 // ── Config ──
 
 #[tauri::command]
@@ -339,6 +349,7 @@ pub fn run() {
             download_and_install_blitz,
             full_uninstall,
             check_blitz_status,
+            check_localization_update,
             get_app_config,
             save_app_config,
             get_data_dir,
