@@ -1,6 +1,6 @@
 {
   "name": "blitz-l10n-installer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "blitz-l10n-installer — Tanks Blitz localization made easy.",
   "type": "module",
   "scripts": {

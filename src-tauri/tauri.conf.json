@@ -27,7 +27,7 @@
     "active": true,
     "targets": ["nsis", "msi"],
     "windows": {
-      "certificateThumbprint": "7FE8AFF847599C7AAB05313A22482124FCFB5593",
+      "certificateThumbprint": "AABD36E979BD2C2294AB1D1576C8958A79F437D1",
       "digestAlgorithm": "sha256",
       "timestampUrl": "http://timestamp.digicert.com",
       "nsis": {
