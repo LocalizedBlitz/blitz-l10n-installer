@@ -1,16 +1,27 @@
 <script lang="ts">
-  import { invoke } from "@tauri-apps/api/core";
-  import { listen } from "@tauri-apps/api/event";
   import { getTranslation, type Language } from "$lib/i18n";
   import { openUrl } from "@tauri-apps/plugin-opener";
 
-  let { lang = 'zh_CN' }: { lang?: Language } = $props();
+  let {
+    lang = 'zh_CN',
+    appVersion = '',
+    updateInfo = null,
+    checkingUpdate = false,
+    downloadingUpdate = false,
+    downloadPercent = 0,
+    onCheckUpdate,
+    onDoUpdate,
+  }: {
+    lang?: Language;
+    appVersion?: string;
+    updateInfo?: { version: string; path: string } | null;
+    checkingUpdate?: boolean;
+    downloadingUpdate?: boolean;
+    downloadPercent?: number;
+    onCheckUpdate?: () => Promise<void>;
+    onDoUpdate?: () => Promise<void>;
+  } = $props();
 
-  let appVersion: string = $state('');
-  let updateInfo: { version: string; path: string } | null = $state(null);
-  let checkingUpdate: boolean = $state(false);
-  let downloadingUpdate: boolean = $state(false);
-  let downloadPercent: number = $state(0);
   let toastMessage: string | null = $state(null);
   let toastType: 'success' | 'error' | 'info' = $state('info');
 
@@ -24,62 +35,22 @@
     setTimeout(() => { toastMessage = null; }, 4000);
   }
 
-  async function loadInfo() {
-    try {
-      appVersion = await invoke<string>('get_app_version');
-    } catch {
-      appVersion = '0.0.0';
-    }
-  }
-
   async function checkUpdate() {
-    checkingUpdate = true;
     try {
-      updateInfo = await invoke<{ version: string; path: string } | null>('check_lbi_update');
+      await onCheckUpdate?.();
     } catch (e: any) {
-      updateInfo = null;
       showToast(typeof e === 'string' ? e : t('error.update_check_failed'), 'error');
     }
-    checkingUpdate = false;
   }
 
   async function doUpdate() {
     if (!updateInfo) return;
-    downloadingUpdate = true;
-    downloadPercent = 0;
     try {
-      await invoke('download_and_install_update', { downloadUrl: updateInfo.path });
+      await onDoUpdate?.();
     } catch {
-      downloadingUpdate = false;
       showToast(t('error.update_download_failed'), 'error');
     }
   }
-
-  const unlisteners: (() => void)[] = [];
-
-  $effect(() => {
-    return () => {
-      for (const fn of unlisteners) fn();
-    };
-  });
-
-  $effect(() => {
-    loadInfo();
-  });
-
-  $effect(() => {
-    if (appVersion) checkUpdate();
-  });
-
-  $effect(() => {
-    const cancel = listen<{ percent: number; downloaded_bytes: number; total_bytes: number }>(
-      'update-download-progress',
-      (event) => {
-        downloadPercent = event.payload.percent;
-      }
-    );
-    cancel.then((fn) => { unlisteners.push(fn); });
-  });
 </script>
 
 <div class="flex flex-col items-center justify-center h-full gap-6 p-8">

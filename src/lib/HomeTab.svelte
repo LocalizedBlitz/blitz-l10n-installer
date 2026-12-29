@@ -23,6 +23,8 @@
     type: string;
   }
 
+  type CompatibilityStatus = 'compatible' | 'update_game' | 'waiting_adaptation' | 'unknown';
+
   interface BlitzStatus {
     path: string;
     version: string;
@@ -31,6 +33,8 @@
     font_version: string;
     loc_language: string;
     is_compatible: boolean;
+    supported_game_version: string;
+    compatibility: CompatibilityStatus;
   }
 
   interface LocalizationUpdateInfo {
@@ -40,6 +44,7 @@
     remote_loc_version: string;
     remote_supported_game_version: string;
     remote_compatible: boolean;
+    remote_compatibility: CompatibilityStatus;
     remote_l10n_etag: string;
     remote_font_etag: string;
   }
@@ -161,14 +166,14 @@
       try {
         map[inst.path] = await invoke<BlitzStatus>('check_blitz_status', { blitzPath: inst.path });
       } catch {
-        map[inst.path] = { path: inst.path, version: '', loc_installed: false, loc_version: '', font_version: '', loc_language: '', is_compatible: false };
+        map[inst.path] = { path: inst.path, version: '', loc_installed: false, loc_version: '', font_version: '', loc_language: '', is_compatible: false, supported_game_version: '', compatibility: 'unknown' };
       }
     }
     statuses = map;
-    // Prune stale update infos for uninstalled or removed instances
+    // Prune stale update infos for removed instances
     const nextUpdates: Record<string, LocalizationUpdateInfo> = {};
     for (const [p, info] of Object.entries(updateInfos)) {
-      if (map[p]?.loc_installed) {
+      if (map[p]) {
         nextUpdates[p] = info;
       }
     }
@@ -177,18 +182,16 @@
   }
 
   async function checkLocalizationUpdates() {
-    const installed = instances.filter(inst => statuses[inst.path]?.loc_installed);
-    await Promise.all(installed.map(async (inst) => {
+    await Promise.all(instances.map(async (inst) => {
       const path = inst.path;
       const status = statuses[path];
-      if (!status?.loc_installed) return;
       checkingUpdates = { ...checkingUpdates, [path]: true };
       try {
         const info = await invoke<LocalizationUpdateInfo>('check_localization_update', {
           blitzPath: path,
-          langId: status.loc_language || blitzLangId,
+          langId: status?.loc_language || blitzLangId,
         });
-        if (statuses[path]?.loc_installed) {
+        if (instances.some(i => i.path === path)) {
           updateInfos = { ...updateInfos, [path]: info };
         }
       } catch {
@@ -330,6 +333,9 @@
       {@const status = statuses[inst.path]}
       {@const updateInfo = updateInfos[inst.path]}
       {@const running = runningStates[inst.path] ?? false}
+      {@const effectiveCompat = updateInfo?.remote_compatibility && updateInfo.remote_compatibility !== 'unknown' ? updateInfo.remote_compatibility : (status?.compatibility ?? 'unknown')}
+      {@const targetGameVersion = updateInfo?.remote_supported_game_version || status?.supported_game_version || ''}
+      {@const isRemoteIncompatible = updateInfo?.remote_compatibility === 'update_game' || updateInfo?.remote_compatibility === 'waiting_adaptation'}
       <div class="card">
         <div class="card-body p-5">
           <div class="flex items-center justify-between mb-3">
@@ -341,6 +347,10 @@
               {#if status?.loc_installed}
                 {#if updateInfo?.has_update}
                   <span class="badge badge-warning">{t('status.update_available')}</span>
+                {:else if effectiveCompat === 'update_game'}
+                  <span class="badge badge-warning">{t('status.update_game')}</span>
+                {:else if effectiveCompat === 'waiting_adaptation'}
+                  <span class="badge badge-info">{t('status.waiting_adaptation')}</span>
                 {:else if status.is_compatible}
                   <span class="badge badge-success">{t('status.localization_installed')}</span>
                 {:else}
@@ -348,6 +358,11 @@
                 {/if}
               {:else}
                 <span class="badge badge-muted">{t('status.localization_not_installed')}</span>
+                {#if updateInfo?.remote_compatibility === 'update_game'}
+                  <span class="badge badge-warning">{t('status.update_game')}</span>
+                {:else if updateInfo?.remote_compatibility === 'waiting_adaptation'}
+                  <span class="badge badge-info">{t('status.waiting_adaptation')}</span>
+                {/if}
               {/if}
             </div>
             {#if instances.length > 1}
@@ -365,14 +380,27 @@
               {#if status?.loc_installed}
                 {status.loc_version || '?'}
                 {#if updateInfo?.l10n_update_available && updateInfo.remote_loc_version}
-                  {#if updateInfo.remote_compatible}
+                  {#if updateInfo.remote_compatibility === 'compatible'}
                     <span class="text-xs ml-1.5 font-medium" style="color: var(--warning);">{t('status.update_available_version', { version: updateInfo.remote_loc_version })}</span>
+                  {:else if updateInfo.remote_compatibility === 'update_game'}
+                    <span class="text-xs ml-1.5 font-medium" style="color: var(--warning);">{t('status.update_game_detail', { version: updateInfo.remote_loc_version, gameVersion: updateInfo.remote_supported_game_version })}</span>
+                  {:else if updateInfo.remote_compatibility === 'waiting_adaptation'}
+                    <span class="text-xs ml-1.5 font-medium" style="color: var(--info);">{t('status.waiting_adaptation_detail', { gameVersion: updateInfo.remote_supported_game_version })}</span>
                   {:else if updateInfo.remote_supported_game_version}
                     <span class="text-xs text-muted ml-1.5">({t('status.remote_requires_game_version', { version: updateInfo.remote_loc_version, gameVersion: updateInfo.remote_supported_game_version })})</span>
                   {/if}
+                {:else if effectiveCompat === 'update_game' && targetGameVersion}
+                  <span class="text-xs ml-1.5 font-medium" style="color: var(--warning);">{t('status.update_game_hint', { gameVersion: targetGameVersion })}</span>
+                {:else if effectiveCompat === 'waiting_adaptation' && targetGameVersion}
+                  <span class="text-xs ml-1.5 font-medium" style="color: var(--info);">{t('status.waiting_adaptation_detail', { gameVersion: targetGameVersion })}</span>
                 {/if}
               {:else}
                 {t('status.not_installed')}
+                {#if updateInfo?.remote_compatibility === 'update_game' && updateInfo.remote_supported_game_version}
+                  <span class="text-xs ml-1.5 font-medium" style="color: var(--warning);">{t('status.update_game_hint', { gameVersion: updateInfo.remote_supported_game_version })}</span>
+                {:else if updateInfo?.remote_compatibility === 'waiting_adaptation' && updateInfo.remote_supported_game_version}
+                  <span class="text-xs ml-1.5 font-medium" style="color: var(--info);">{t('status.waiting_adaptation_detail', { gameVersion: updateInfo.remote_supported_game_version })}</span>
+                {/if}
               {/if}
             </span>
             <span class="text-muted">{t('label.font')}:</span>
@@ -435,7 +463,7 @@
                   {t('button.uninstall_localization')}
                 </button>
               {:else}
-                <button class="btn btn-sm btn-primary" onclick={() => withKillCheck(inst.path, () => onInstall(inst.path))} disabled={installingPath !== ''}>
+                <button class="btn btn-sm btn-primary" onclick={() => withKillCheck(inst.path, () => onInstall(inst.path))} disabled={installingPath !== '' || isRemoteIncompatible}>
                   {#if installingPath === inst.path}
                     <svg class="animate-spin h-3 w-3 text-muted" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
                   {/if}

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use tauri::Emitter;
 
 // ── Data structures ──
@@ -44,6 +45,15 @@ pub struct ExtractManifest {
     pub files: HashMap<String, Vec<String>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatibilityStatus {
+    Compatible,
+    UpdateGame,
+    WaitingAdaptation,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstInfo {
     pub language: String,
@@ -54,6 +64,8 @@ pub struct InstInfo {
     pub font_etag: String,
     pub font_id: String,
     pub installed_game_version: String,
+    #[serde(default)]
+    pub supported_game_version: String,
     pub app_version: String,
     pub backups: HashMap<String, String>,
     #[serde(default)]
@@ -70,6 +82,7 @@ pub struct LocalizationUpdateInfo {
     pub remote_loc_version: String,
     pub remote_supported_game_version: String,
     pub remote_compatible: bool,
+    pub remote_compatibility: CompatibilityStatus,
     pub remote_l10n_etag: String,
     pub remote_font_etag: String,
 }
@@ -83,6 +96,8 @@ pub struct BlitzStatus {
     pub font_version: String,
     pub loc_language: String,
     pub is_compatible: bool,
+    pub supported_game_version: String,
+    pub compatibility: CompatibilityStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,6 +115,7 @@ pub struct ProgressPayload {
 const INST_INFO_FILE: &str = "lbi_inst.json";
 const METADATA_CACHE_FILE: &str = "blitz_metadata.json";
 static INSPECT_COUNTER: AtomicU64 = AtomicU64::new(0);
+static CACHE_DOWNLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 fn normalize_etag(raw: &str) -> String {
     let s = raw.trim();
@@ -144,6 +160,45 @@ fn is_version_compatible(supported: &str, actual: &str) -> bool {
         return stripped.is_empty() || stripped.starts_with('.');
     }
     false
+}
+
+fn parse_version_segments(v: &str) -> Vec<u32> {
+    v.split('.')
+        .filter_map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.is_empty() { None } else { digits.parse::<u32>().ok() }
+        })
+        .collect()
+}
+
+fn compare_game_version(supported: &str, actual: &str) -> CompatibilityStatus {
+    let sup = supported.trim();
+    let act = actual.trim();
+    if sup == "*" {
+        return CompatibilityStatus::Compatible;
+    }
+    if sup.is_empty() || act.is_empty() {
+        return CompatibilityStatus::Unknown;
+    }
+    if is_version_compatible(sup, act) {
+        return CompatibilityStatus::Compatible;
+    }
+    let sup_segs = parse_version_segments(sup);
+    let act_segs = parse_version_segments(act);
+    if sup_segs.is_empty() || act_segs.is_empty() {
+        return CompatibilityStatus::Unknown;
+    }
+    for i in 0..sup_segs.len().max(act_segs.len()) {
+        let s = sup_segs.get(i).copied().unwrap_or(0);
+        let a = act_segs.get(i).copied().unwrap_or(0);
+        if s > a {
+            return CompatibilityStatus::UpdateGame;
+        }
+        if s < a {
+            return CompatibilityStatus::WaitingAdaptation;
+        }
+    }
+    CompatibilityStatus::Compatible
 }
 
 // ── Metadata ──
@@ -222,6 +277,11 @@ async fn ensure_cached_7z(
     label: &str,
     expected_etag: &str,
 ) -> Result<(PathBuf, String), String> {
+    let _guard = CACHE_DOWNLOAD_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
     let cache = cache_dir();
     let cached_7z = cache.join(format!("{}.7z", label));
     let cached_etag_path = cache.join(format!("{}.etag", label));
@@ -279,23 +339,10 @@ pub async fn check_localization_update(
     let old_inst: Option<InstInfo> = std::fs::read_to_string(&inst_info_path)
         .ok()
         .and_then(|c| serde_json::from_str(&c).ok());
-    let Some(old_inst) = old_inst else {
-        return Ok(LocalizationUpdateInfo {
-            has_update: false,
-            l10n_update_available: false,
-            font_update_available: false,
-            remote_loc_version: String::new(),
-            remote_supported_game_version: String::new(),
-            remote_compatible: false,
-            remote_l10n_etag: String::new(),
-            remote_font_etag: String::new(),
-        });
-    };
 
-    let target_lang = if !old_inst.language.is_empty() {
-        old_inst.language.as_str()
-    } else {
-        lang_id
+    let target_lang = match old_inst.as_ref() {
+        Some(inst) if !inst.language.is_empty() => inst.language.as_str(),
+        _ => lang_id,
     };
 
     let metadata_items = fetch_blitz_metadata(proxy_url).await?;
@@ -306,6 +353,26 @@ pub async fn check_localization_update(
 
     let client = build_client(proxy_url)?;
     let (_, mut remote_l10n_etag) = fetch_head_info(&client, &lang_meta.l10n.path).await?;
+    let exe_version = crate::version::get_exe_version(blitz_path).unwrap_or_default();
+
+    let Some(old_inst) = old_inst else {
+        let (cached_l10n_path, effective_etag) =
+            ensure_cached_7z(&client, &lang_meta.l10n.path, "l10n", &remote_l10n_etag).await?;
+        let manifest = read_manifest_from_7z(&cached_l10n_path)?;
+        let remote_compatibility = compare_game_version(&manifest.supported_game_version, &exe_version);
+        return Ok(LocalizationUpdateInfo {
+            has_update: false,
+            l10n_update_available: false,
+            font_update_available: false,
+            remote_loc_version: manifest.version,
+            remote_supported_game_version: manifest.supported_game_version,
+            remote_compatible: remote_compatibility == CompatibilityStatus::Compatible,
+            remote_compatibility,
+            remote_l10n_etag: effective_etag,
+            remote_font_etag: String::new(),
+        });
+    };
+
     let remote_font_etag = if let Some(fm) = &lang_meta.font {
         match fetch_head_info(&client, &fm.path).await {
             Ok((_, et)) => et,
@@ -325,21 +392,38 @@ pub async fn check_localization_update(
         && !remote_font_etag.is_empty()
         && !etags_match(&old_inst.font_etag, &remote_font_etag);
 
-    let exe_version = crate::version::get_exe_version(blitz_path).unwrap_or_default();
-
-    let (l10n_update_available, remote_loc_version, remote_supported_game_version, remote_compatible) =
-        if l10n_etag_changed {
-            let (cached_l10n_path, effective_etag) =
-                ensure_cached_7z(&client, &lang_meta.l10n.path, "l10n", &remote_l10n_etag).await?;
-            let manifest = read_manifest_from_7z(&cached_l10n_path)?;
-            let compat = is_version_compatible(&manifest.supported_game_version, &exe_version);
-            remote_l10n_etag = effective_etag;
-            (true, manifest.version, manifest.supported_game_version, compat)
+    let (
+        l10n_update_available,
+        remote_loc_version,
+        remote_supported_game_version,
+        remote_compatibility,
+    ) = if l10n_etag_changed {
+        let (cached_l10n_path, effective_etag) =
+            ensure_cached_7z(&client, &lang_meta.l10n.path, "l10n", &remote_l10n_etag).await?;
+        let manifest = read_manifest_from_7z(&cached_l10n_path)?;
+        let compat = compare_game_version(&manifest.supported_game_version, &exe_version);
+        remote_l10n_etag = effective_etag;
+        (true, manifest.version, manifest.supported_game_version, compat)
+    } else {
+        let supported_ver = if !old_inst.supported_game_version.is_empty() {
+            old_inst.supported_game_version.clone()
         } else {
-            let compat = is_version_compatible(&old_inst.installed_game_version, &exe_version);
-            (false, old_inst.loc_version.clone(), String::new(), compat)
+            let cache = cache_dir();
+            let cached_7z = cache.join("l10n.7z");
+            let cached_etag = std::fs::read_to_string(cache.join("l10n.etag")).unwrap_or_default();
+            if cached_7z.exists() && etags_match(&cached_etag, &remote_l10n_etag) {
+                read_manifest_from_7z(&cached_7z)
+                    .map(|m| m.supported_game_version)
+                    .unwrap_or_else(|_| old_inst.installed_game_version.clone())
+            } else {
+                old_inst.installed_game_version.clone()
+            }
         };
+        let compat = compare_game_version(&supported_ver, &exe_version);
+        (false, old_inst.loc_version.clone(), supported_ver, compat)
+    };
 
+    let remote_compatible = remote_compatibility == CompatibilityStatus::Compatible;
     let has_update = (l10n_update_available && remote_compatible) || font_update_available;
 
     Ok(LocalizationUpdateInfo {
@@ -349,6 +433,7 @@ pub async fn check_localization_update(
         remote_loc_version,
         remote_supported_game_version,
         remote_compatible,
+        remote_compatibility,
         remote_l10n_etag,
         remote_font_etag,
     })
@@ -584,13 +669,13 @@ pub async fn install_blitz(app: Option<&tauri::AppHandle>, blitz_path: &str, lan
     )
     .await?;
 
-    let (l10n_version, final_l10n_files) = if l10n_extracted {
+    let (l10n_version, final_l10n_files, l10n_supported_game_version) = if l10n_extracted {
         if l10n_extract_dir.join("metadata.json").exists() {
             let l10n_manifest: ExtractManifest = {
                 let content = std::fs::read_to_string(l10n_extract_dir.join("metadata.json")).map_err(|e| format!("Failed to read l10n metadata.json: {}", e))?;
                 serde_json::from_str(&content).map_err(|e| format!("Failed to parse l10n metadata.json: {}", e))?
             };
-            if !is_version_compatible(&l10n_manifest.supported_game_version, &game_version) {
+            if compare_game_version(&l10n_manifest.supported_game_version, &game_version) != CompatibilityStatus::Compatible {
                 let _ = std::fs::remove_dir_all(&l10n_extract_dir);
                 return Err(format!("No supported version: artifact requires game version {}, but you have {}", l10n_manifest.supported_game_version, game_version));
             }
@@ -613,17 +698,19 @@ pub async fn install_blitz(app: Option<&tauri::AppHandle>, blitz_path: &str, lan
                 idx += 1;
                 if let Some(app) = app { emit_progress(app, blitz_path, "install_l10n", (idx as f64 / l10n_manifest.files.len().max(1) as f64 * 100.0).min(99.0) as u32, "installing_l10n", 0, 0); }
             }
-            (l10n_manifest.version, new_l10n_files)
+            (l10n_manifest.version, new_l10n_files, l10n_manifest.supported_game_version)
         } else {
             (
                 old_inst.as_ref().map(|i| i.loc_version.clone()).unwrap_or_default(),
                 old_l10n_files.clone(),
+                old_inst.as_ref().map(|i| i.supported_game_version.clone()).unwrap_or_default(),
             )
         }
     } else {
         (
             old_inst.as_ref().map(|i| i.loc_version.clone()).unwrap_or_default(),
             old_l10n_files.clone(),
+            old_inst.as_ref().map(|i| i.supported_game_version.clone()).unwrap_or_default(),
         )
     };
     let _ = std::fs::remove_dir_all(&l10n_extract_dir);
@@ -716,6 +803,7 @@ pub async fn install_blitz(app: Option<&tauri::AppHandle>, blitz_path: &str, lan
         font_etag,
         font_id: font_meta.map(|f| f.id.clone()).unwrap_or_default(),
         installed_game_version: game_version,
+        supported_game_version: l10n_supported_game_version,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         backups: all_backups,
         l10n_files: final_l10n_files,
@@ -749,11 +837,37 @@ pub fn check_blitz_status(blitz_path: &str, exe_version: &str) -> BlitzStatus {
     let inst_info_path = data_dir.join(INST_INFO_FILE);
     if let Ok(content) = std::fs::read_to_string(&inst_info_path) {
         if let Ok(info) = serde_json::from_str::<InstInfo>(&content) {
-            let is_compatible = is_version_compatible(&info.installed_game_version, exe_version);
-            return BlitzStatus { path: blitz_path.to_string(), version: exe_version.to_string(), loc_installed: true, loc_version: info.loc_version, font_version: info.font_version, loc_language: info.language, is_compatible };
+            let target_ver = if !info.supported_game_version.is_empty() {
+                &info.supported_game_version
+            } else {
+                &info.installed_game_version
+            };
+            let compatibility = compare_game_version(target_ver, exe_version);
+            let is_compatible = compatibility == CompatibilityStatus::Compatible;
+            return BlitzStatus {
+                path: blitz_path.to_string(),
+                version: exe_version.to_string(),
+                loc_installed: true,
+                loc_version: info.loc_version,
+                font_version: info.font_version,
+                loc_language: info.language,
+                is_compatible,
+                supported_game_version: info.supported_game_version,
+                compatibility,
+            };
         }
     }
-    BlitzStatus { path: blitz_path.to_string(), version: exe_version.to_string(), loc_installed: false, loc_version: String::new(), font_version: String::new(), loc_language: String::new(), is_compatible: false }
+    BlitzStatus {
+        path: blitz_path.to_string(),
+        version: exe_version.to_string(),
+        loc_installed: false,
+        loc_version: String::new(),
+        font_version: String::new(),
+        loc_language: String::new(),
+        is_compatible: false,
+        supported_game_version: String::new(),
+        compatibility: CompatibilityStatus::Unknown,
+    }
 }
 
 pub fn get_cache_size_bytes() -> u64 {
@@ -877,5 +991,18 @@ mod tests {
         assert!(!added_v2.exists());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_compare_game_version() {
+        assert_eq!(compare_game_version("*", "26.12.1.19"), CompatibilityStatus::Compatible);
+        assert_eq!(compare_game_version("26.12", "26.12.1.19"), CompatibilityStatus::Compatible);
+        assert_eq!(compare_game_version("26.12.1.19", "26.12.1.19"), CompatibilityStatus::Compatible);
+        assert_eq!(compare_game_version("26.13", "26.12.1.19"), CompatibilityStatus::UpdateGame);
+        assert_eq!(compare_game_version("26.12.2", "26.12.1.19"), CompatibilityStatus::UpdateGame);
+        assert_eq!(compare_game_version("26.11", "26.12.1.19"), CompatibilityStatus::WaitingAdaptation);
+        assert_eq!(compare_game_version("26.12.0", "26.12.1.19"), CompatibilityStatus::WaitingAdaptation);
+        assert_eq!(compare_game_version("", "26.12.1.19"), CompatibilityStatus::Unknown);
+        assert_eq!(compare_game_version("26.12", ""), CompatibilityStatus::Unknown);
     }
 }

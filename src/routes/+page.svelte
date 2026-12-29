@@ -4,6 +4,12 @@
   import AboutTab from "$lib/AboutTab.svelte";
   import { getTranslation, type Language } from "$lib/i18n";
   import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
+
+  interface AppUpdateInfo {
+    version: string;
+    path: string;
+  }
 
   let activeTab: number = $state(0);
   let settingsRefreshKey: number = $state(0);
@@ -13,10 +19,57 @@
   let gBlitzPaths: string[] = $state([]);
   let gRunningStates: Record<string, boolean> = $state({});
 
+  let appVersion: string = $state('');
+  let appUpdateInfo: AppUpdateInfo | null = $state(null);
+  let checkingAppUpdate: boolean = $state(false);
+  let downloadingAppUpdate: boolean = $state(false);
+  let appUpdateDownloadPercent: number = $state(0);
+  let showUpdateModal: boolean = $state(false);
+  let updateModalError: string | null = $state(null);
+
   let key = $state(0);
 
-  function t(keyStr: string): string {
-    return getTranslation(keyStr, lang);
+  function t(keyStr: string, params?: Record<string, string>): string {
+    return getTranslation(keyStr, lang, params);
+  }
+
+  async function checkAppUpdate(isStartup = false) {
+    checkingAppUpdate = true;
+    try {
+      const result = await invoke<AppUpdateInfo | null>('check_lbi_update');
+      appUpdateInfo = result;
+      if (isStartup && result) {
+        showUpdateModal = true;
+      }
+    } catch (e) {
+      appUpdateInfo = null;
+      if (!isStartup) {
+        throw e;
+      }
+    } finally {
+      checkingAppUpdate = false;
+    }
+  }
+
+  async function startAppUpdate() {
+    if (!appUpdateInfo || downloadingAppUpdate) return;
+    downloadingAppUpdate = true;
+    appUpdateDownloadPercent = 0;
+    updateModalError = null;
+    try {
+      await invoke('download_and_install_update', { downloadUrl: appUpdateInfo.path });
+    } catch (e) {
+      downloadingAppUpdate = false;
+      updateModalError = t('error.update_download_failed');
+      throw e;
+    }
+  }
+
+  function dismissUpdateModal() {
+    if (!downloadingAppUpdate) {
+      showUpdateModal = false;
+      updateModalError = null;
+    }
   }
 
   async function checkRunning() {
@@ -92,6 +145,28 @@
   $effect(() => {
     loadConfig();
   });
+
+  let appUpdateInitialized = false;
+  $effect(() => {
+    if (!appUpdateInitialized) {
+      appUpdateInitialized = true;
+      invoke<string>('get_app_version')
+        .then((v) => { appVersion = v; })
+        .catch(() => { appVersion = '0.0.0'; });
+      checkAppUpdate(true);
+    }
+  });
+
+  $effect(() => {
+    let unlisten: (() => void) | null = null;
+    listen<{ percent: number; downloaded_bytes: number; total_bytes: number }>(
+      'update-download-progress',
+      (event) => {
+        appUpdateDownloadPercent = event.payload.percent;
+      }
+    ).then((fn) => { unlisten = fn; });
+    return () => { unlisten?.(); };
+  });
 </script>
 
 <div class="flex flex-col h-screen" style="background: var(--bg);">
@@ -105,7 +180,16 @@
         {t('menu.settings')}
       </button>
       <button class="tab" class:tab-active={activeTab === 2} onclick={() => (activeTab = 2)}>
-        {t('menu.about')}
+        <span class="inline-flex items-center gap-1.5">
+          {t('menu.about')}
+          {#if appUpdateInfo}
+            <span
+              class="inline-block w-2 h-2 rounded-full shrink-0"
+              style="background: var(--danger);"
+              aria-label={t('about.update_available', { version: appUpdateInfo.version })}
+            ></span>
+          {/if}
+        </span>
       </button>
     </nav>
     <button
@@ -135,7 +219,53 @@
       <SettingsTab {lang} {onLangChange} refreshKey={settingsRefreshKey} />
     </div>
     <div style="display: {activeTab === 2 ? 'contents' : 'none'}">
-      <AboutTab {lang} />
+      <AboutTab
+        {lang}
+        {appVersion}
+        updateInfo={appUpdateInfo}
+        checkingUpdate={checkingAppUpdate}
+        downloadingUpdate={downloadingAppUpdate}
+        downloadPercent={appUpdateDownloadPercent}
+        onCheckUpdate={() => checkAppUpdate(false)}
+        onDoUpdate={startAppUpdate}
+      />
     </div>
   </main>
 </div>
+
+{#if showUpdateModal && appUpdateInfo}
+  <div
+    class="modal-backdrop"
+    style="z-index: 1000;"
+    role="dialog"
+    aria-modal="true"
+    tabindex="-1"
+    onclick={(e: MouseEvent) => { if (e.target === e.currentTarget) dismissUpdateModal(); }}
+    onkeydown={(e: KeyboardEvent) => e.key === 'Escape' && dismissUpdateModal()}
+  >
+    <div class="modal-box">
+      <h3 class="text-lg font-bold mb-2">{t('about.update_dialog_title')}</h3>
+      <p class="text-sm mb-3">
+        {t('about.update_dialog_msg', { current: appVersion, version: appUpdateInfo.version })}
+      </p>
+      {#if updateModalError}
+        <p class="text-xs mb-3" style="color: var(--danger);">{updateModalError}</p>
+      {/if}
+      {#if downloadingAppUpdate}
+        <div class="flex flex-col gap-2 py-2">
+          <progress class="progress w-full" value={appUpdateDownloadPercent} max="100"></progress>
+          <span class="text-xs text-muted text-center">
+            {t('about.update_download_progress', { percent: String(appUpdateDownloadPercent) })}
+          </span>
+        </div>
+      {:else}
+        <div class="modal-action">
+          <button class="btn btn-sm btn-outline" onclick={dismissUpdateModal}>{t('button.later')}</button>
+          <button class="btn btn-sm btn-primary" onclick={() => { startAppUpdate().catch(() => {}); }}>
+            {t('about.update_now')}
+          </button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
